@@ -43,10 +43,11 @@ GuiRuntime::GuiRuntime()
 #endif
             const bool keys_released =
                 keyboard_.ReleaseRemotePressedKeys(id, "input_queue_reset");
+            const bool touch_released = devices_.ReleaseTouch(id);
             const bool mouse_released = devices_.ReleaseRemoteMouseButtons(id);
             std::lock_guard lock(remote_pointer_input_mutex_);
             last_remote_pointer_input_time_.erase(id);
-            return keys_released && mouse_released ? InputOutcome::applied
+            return keys_released && mouse_released && touch_released ? InputOutcome::applied
                                                    : InputOutcome::failed;
           },
           [](const std::string& id, int64_t queued_ms, int64_t execution_ms,
@@ -84,7 +85,7 @@ GuiRuntime::~GuiRuntime() {
   RestoreHostDisplayResolutions(true);
 }
 
-void GuiRuntime::SendRemoteInput(const RemoteAction& action, float wheel_delta) {
+void GuiRuntime::SendRemoteInput(RemoteAction action, float wheel_delta) {
   const bool mouse = action.type == ControlType::mouse;
   const bool mouse_move = mouse && action.m.flag == MouseFlag::move;
   if (!mouse && action.type != ControlType::keyboard &&
@@ -112,6 +113,7 @@ void GuiRuntime::SendRemoteInput(const RemoteAction& action, float wheel_delta) 
     return;
   const bool wheel = mouse && (action.m.flag == MouseFlag::wheel_vertical ||
                                action.m.flag == MouseFlag::wheel_horizontal);
+  if (mouse && !wheel) action.pointer_sequence = ++pointer_sequence_;
   auto message = wheel ? std::string{} : action.to_json();
   for (const auto& [id, props] : remote_sessions_) {
     if ((!group && id != target_id) || !available(props)) continue;
@@ -138,17 +140,14 @@ void GuiRuntime::SendRemoteInput(const RemoteAction& action, float wheel_delta) 
       std::lock_guard cursor_lock(props->remote_cursor_state_mutex_);
       props->cursor_presentation_.NoteInput(SDL_GetTicks());
     }
-    // Reuse exactly the leader's mapped coordinates and key metadata. Neither
-    // gallery filters nor the follower's preview dimensions affect input.
-    // Move updates supersede old positions and must not wait for KCP retries.
-    // Use the negotiated unreliable stream; clicks and wheel events remain
-    // on the reliable mouse stream, with their own absolute coordinates.
+    // Keep Shift transitions, clicks and wheel gestures in the same reliable
+    // order. The receiver dispatches input by action type. Hover stays lossy.
     const int result = mouse_move
         ? MiniRtcSendDataFrame(props->peer_, message.data(), message.size(),
                         props->data_label_.c_str())
         : MiniRtcSendReliableDataFrame(
               props->peer_, message.data(), message.size(),
-              mouse ? props->mouse_label_.c_str() : props->keyboard_label_.c_str());
+              props->keyboard_label_.c_str());
     if (result != 0) LOG_WARN("Send remote input failed, ret={}", result);
   }
 }
@@ -346,14 +345,13 @@ int GuiRuntime::CreateConnectionPeer() {
   // MiniRTC selects the available hardware backend and falls back to software.
   params_.hardware_acceleration = true;
 #if defined(_WIN32) || (defined(__linux__) && !defined(__OHOS__)) || defined(__APPLE__)
-  // Windows and Linux retain pooled CPU NV12 frames or CUDA device frames;
-  // macOS retains VideoToolbox CVPixelBuffers for direct Metal sampling. All
-  // platforms fall back to a packed CPU copy when native upload is unavailable.
+  // Retain decoder textures or pooled planes for presentation. Snapshots and
+  // renderers without native interop can still request packed CPU NV12.
   params_.native_video_output = true;
 #else
   params_.native_video_output = false;
 #endif
-  preferred_video_codec_ = config_center_->GetVideoEncodeFormat();
+  preferred_video_codec_ = config_center_->GetPreferredVideoCodec();
   params_.turn_mode = static_cast<MiniRtcTurnMode>(config_center_->GetTurnMode());
   params_.direct_start_bitrate_bps = config_center_->GetDirectStartBitrateBps();
   params_.relay_start_bitrate_bps = config_center_->GetRelayStartBitrateBps();
@@ -371,8 +369,6 @@ int GuiRuntime::CreateConnectionPeer() {
   params_.on_receive_video_buffer = nullptr;
   params_.on_receive_audio_buffer = PeerEventHandler::OnReceiveAudioBuffer;
   params_.on_receive_data_buffer = PeerEventHandler::OnReceiveDataBuffer;
-
-  params_.on_receive_video_frame = PeerEventHandler::OnReceiveVideoBuffer;
 
   params_.on_signal_status = PeerEventHandler::OnSignalStatus;
   params_.on_signal_message = PeerEventHandler::OnSignalMessage;
@@ -415,10 +411,7 @@ int GuiRuntime::CreateConnectionPeer() {
       local_host_->Send({{"op", "hello"},
           {"privacy_on_connect", config_center_->IsEnablePrivacyScreen()},
           {"privacy_requested", privacy_.Requested() || config_center_->IsEnablePrivacyScreen()}});
-      // Outgoing viewer/direct sessions still register their native streams
-      // from the user's local display metadata; this does not start capture.
-      devices_.EnsureCaptureReady();
-      LOG_INFO("GUI attached to persistent host; no second signaling login");
+      LOG_INFO("GUI waiting for persistent host status");
       return 0;
     }
 #endif
@@ -478,10 +471,10 @@ void GuiRuntime::HandleRecentConnections() {
       const auto direct = props->lan_session_;
       const Thumbnail::LanTarget target =
           direct ? Thumbnail::LanTarget{direct->target.address,
-                                        direct->target.port}
+                                        direct->target.port,
+                                        direct->channel->peer_fingerprint}
                  : Thumbnail::LanTarget{};
-      const auto record_id =
-          direct ? Thumbnail::LanRecordId(target.address, target.port) : props->remote_id_;
+      const auto& record_id = props->DeviceRecordId();
       if (props->history_store_ && props->history_store_->SaveToThumbnail(
               nullptr, 0, 0, record_id, host_name,
               props->remember_password_ ? props->remote_password_ : "",
